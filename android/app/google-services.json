@@ -1,0 +1,48 @@
+{
+  "project_info": {
+    "project_number": "884252988782",
+    "project_id": "banastak-1927e",
+    "storage_bucket": "banastak-1927e.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:884252988782:android:ac3b9cac3529c547b39d7f",
+        "android_client_info": {
+          "package_name": "com.example.banastak"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCpzTfj3--7cO8AC0iGMBnoN5EymLQ5xvE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:884252988782:android:98caa10102aed629b39d7f",
+        "android_client_info": {
+          "package_name": "com.khalid.banastak"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCpzTfj3--7cO8AC0iGMBnoN5EymLQ5xvE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
