@@ -13,6 +13,86 @@ class ResultsScreen extends StatefulWidget {
 
 class _ResultsScreenState extends State<ResultsScreen> {
   final Map<String, String> _userNamesCache = {};
+  bool _isStatsExpanded = false;
+  final Set<String> _processedMatches = {}; // لمنع التحديثات المتكررة
+
+  // يمكنك تغيير مدة الموافقة التلقائية من هنا بسهولة
+  final _autoConfirmDuration = const Duration(days: 3);
+  
+  @override
+  void dispose() {
+    _processedMatches.clear(); // مسح القائمة عند الخروج من الشاشة
+    super.dispose();
+  }
+
+  /// يتحقق من المباراة ويقوم بتحديث موافقات اللاعبين المعلقة وحالة المباراة إذا انتهت مدتها
+  void _checkAndUpdateMatchStatus(DocumentSnapshot matchDoc) async {
+    if (_processedMatches.contains(matchDoc.id)) {
+      return;
+    }
+
+    final match = matchDoc.data() as Map<String, dynamic>;
+    final status = match['status'] as String?;
+    final timestamp = match['timestamp'] as Timestamp?;
+
+    // التحقق فقط إذا كانت الحالة "معلقة" والتاريخ موجود
+    if (status == 'pending' && timestamp != null) {
+      final timeLimit = DateTime.now().subtract(_autoConfirmDuration);
+      
+      // إذا مر الوقت المحدد، قم بالموافقة التلقائية
+      if (timestamp.toDate().isBefore(timeLimit)) {
+        _processedMatches.add(matchDoc.id);
+        
+        final Map<String, dynamic> playerConfirmations = Map<String, dynamic>.from(match['player_responses'] ?? {});
+        
+        if (playerConfirmations.isEmpty) {
+            _processedMatches.remove(matchDoc.id);
+            return;
+        }
+
+        final updatedConfirmations = Map<String, dynamic>.from(playerConfirmations);
+        bool needsUpdate = false;
+
+        // المرور على كل اللاعبين وتغيير حالتهم من معلقة إلى موافق عليها
+        playerConfirmations.forEach((uid, currentStatus) {
+          if (currentStatus == 'pending') {
+            updatedConfirmations[uid] = 'accepted';
+            needsUpdate = true;
+          }
+        });
+
+        // إذا كان هناك تحديثات، أرسلها إلى قاعدة البيانات
+        if (needsUpdate) {
+          try {
+            // قم بتحديث موافقات اللاعبين وحالة المباراة في نفس الوقت
+            await FirebaseFirestore.instance.collection('matches').doc(matchDoc.id).update({
+              'player_responses': updatedConfirmations,
+              'status': 'confirmed', // تحديث حالة المباراة الرئيسية
+              'auto_confirmed': true, // حقل اختياري لتمييز الموافقة التلقائية
+            });
+            print("Match ${matchDoc.id} and player confirmations have been auto-updated.");
+          } catch (e) {
+            _processedMatches.remove(matchDoc.id);
+            print("Failed to auto-update match ${matchDoc.id}: $e");
+          }
+        }
+      }
+    }
+  }
+
+  /// دالة لتشغيل الفحص على كل المباريات التي تصل من قاعدة البيانات
+  void _runAutoConfirmCheckOnSnapshot(List<QueryDocumentSnapshot> matches) {
+    // ابحث فقط عن المباريات المعلقة
+    final pendingMatches = matches.where((doc) {
+      final data = doc.data() as Map<String, dynamic>?;
+      return data?['status'] == 'pending';
+    });
+
+    // قم بتشغيل دالة التحقق لكل مباراة معلقة
+    for (final matchDoc in pendingMatches) {
+      _checkAndUpdateMatchStatus(matchDoc);
+    }
+  }
 
   Future<String> _getUserName(String uid) async {
     if (_userNamesCache.containsKey(uid)) {
@@ -32,17 +112,20 @@ class _ResultsScreenState extends State<ResultsScreen> {
     }
   }
 
-  // [تعديل] دالة حساب الإحصائيات لإضافة تفاصيل أكثر
   Map<String, dynamic> _calculatePersonalStats(List<QueryDocumentSnapshot> matches, String currentUserUid) {
     int soloWins = 0;
     int soloLosses = 0;
     int teamWins = 0;
     int teamLosses = 0;
     
+    final Map<String, int> opponentPlayCount = {};
+    final Map<String, int> opponentWinCount = {};
     final Map<String, int> teammatePlayCount = {};
     final Map<String, int> teammateWinCount = {};
-    final Map<String, int> customTeamPlayCount = {};
-    final Map<String, int> customTeamWinCount = {};
+    final Map<String, int> soloCustomTeamPlayCount = {};
+    final Map<String, int> soloCustomTeamWinCount = {};
+    final Map<String, int> groupCustomTeamPlayCount = {};
+    final Map<String, int> groupCustomTeamWinCount = {};
 
     for (var doc in matches) {
       final match = doc.data() as Map<String, dynamic>;
@@ -57,20 +140,33 @@ class _ResultsScreenState extends State<ResultsScreen> {
 
       final bool amIInTeam1 = team1Uids.contains(currentUserUid);
       final myTeamUids = amIInTeam1 ? team1Uids : team2Uids;
+      final opponentTeamUids = amIInTeam1 ? team2Uids : team1Uids;
       final String? myTeamCustomName = amIInTeam1 ? team1CustomName : team2CustomName;
-      final bool isSolo = myTeamUids.length == 1;
+      final bool isSolo = myTeamUids.length == 1 && opponentTeamUids.length == 1;
       
       final bool isWinner = amIInTeam1 ? (team1Score > team2Score) : (team2Score > team1Score);
       final bool isDraw = team1Score == team2Score;
 
       if (isDraw) continue;
 
+      for (final opponentUid in opponentTeamUids) {
+        opponentPlayCount[opponentUid] = (opponentPlayCount[opponentUid] ?? 0) + 1;
+        if (isWinner) {
+          opponentWinCount[opponentUid] = (opponentWinCount[opponentUid] ?? 0) + 1;
+        }
+      }
+
       if (isSolo) {
         if (isWinner) soloWins++; else soloLosses++;
+        if (myTeamCustomName != null && myTeamCustomName.isNotEmpty) {
+          soloCustomTeamPlayCount[myTeamCustomName] = (soloCustomTeamPlayCount[myTeamCustomName] ?? 0) + 1;
+          if (isWinner) {
+            soloCustomTeamWinCount[myTeamCustomName] = (soloCustomTeamWinCount[myTeamCustomName] ?? 0) + 1;
+          }
+        }
       } else {
         if (isWinner) teamWins++; else teamLosses++;
         
-        // إحصائيات الزملاء
         final teammates = myTeamUids.where((uid) => uid != currentUserUid);
         for (final mateUid in teammates) {
           teammatePlayCount[mateUid] = (teammatePlayCount[mateUid] ?? 0) + 1;
@@ -79,62 +175,50 @@ class _ResultsScreenState extends State<ResultsScreen> {
           }
         }
 
-        // [جديد] إحصائيات أسماء الفرق
         if (myTeamCustomName != null && myTeamCustomName.isNotEmpty) {
-          customTeamPlayCount[myTeamCustomName] = (customTeamPlayCount[myTeamCustomName] ?? 0) + 1;
+          groupCustomTeamPlayCount[myTeamCustomName] = (groupCustomTeamPlayCount[myTeamCustomName] ?? 0) + 1;
           if (isWinner) {
-            customTeamWinCount[myTeamCustomName] = (customTeamWinCount[myTeamCustomName] ?? 0) + 1;
+            groupCustomTeamWinCount[myTeamCustomName] = (groupCustomTeamWinCount[myTeamCustomName] ?? 0) + 1;
           }
         }
       }
     }
 
-    // العثور على أفضل زميل وأفضل فريق
-    String? favoriteTeammateUid;
-    int favoriteTeammatePlayCount = 0;
-    if (teammatePlayCount.isNotEmpty) {
-      final entry = teammatePlayCount.entries.reduce((a, b) => a.value > b.value ? a : b);
-      favoriteTeammateUid = entry.key;
-      favoriteTeammatePlayCount = entry.value;
-    }
-    
-    String? mostSuccessfulTeammateUid;
-    int mostSuccessfulTeammateWinCount = 0;
-    if (teammateWinCount.isNotEmpty) {
-      final entry = teammateWinCount.entries.reduce((a, b) => a.value > b.value ? a : b);
-      mostSuccessfulTeammateUid = entry.key;
-      mostSuccessfulTeammateWinCount = entry.value;
+    String? getTopKey(Map<String, int> map) {
+      if (map.isEmpty) return null;
+      return map.entries.reduce((a, b) => a.value > b.value ? a : b).key;
     }
 
-    String? favoriteCustomTeamName;
-    int favoriteCustomTeamPlayCount = 0;
-    if (customTeamPlayCount.isNotEmpty) {
-      final entry = customTeamPlayCount.entries.reduce((a, b) => a.value > b.value ? a : b);
-      favoriteCustomTeamName = entry.key;
-      favoriteCustomTeamPlayCount = entry.value;
-    }
-
-    String? mostSuccessfulCustomTeamName;
-    int mostSuccessfulCustomTeamWinCount = 0;
-    if (customTeamWinCount.isNotEmpty) {
-      final entry = customTeamWinCount.entries.reduce((a, b) => a.value > b.value ? a : b);
-      mostSuccessfulCustomTeamName = entry.key;
-      mostSuccessfulCustomTeamWinCount = entry.value;
-    }
+    final mostPlayedOpponentUid = getTopKey(opponentPlayCount);
+    final mostWinsAgainstOpponentUid = getTopKey(opponentWinCount);
+    final mostPlayedWithTeammateUid = getTopKey(teammatePlayCount);
+    final mostWinsWithTeammateUid = getTopKey(teammateWinCount);
+    final mostPlayedWithSoloCustomTeam = getTopKey(soloCustomTeamPlayCount);
+    final mostWinsWithSoloCustomTeam = getTopKey(soloCustomTeamWinCount);
+    final mostPlayedWithGroupCustomTeam = getTopKey(groupCustomTeamPlayCount);
+    final mostWinsWithGroupCustomTeam = getTopKey(groupCustomTeamWinCount);
 
     return {
       'soloWins': soloWins,
       'soloLosses': soloLosses,
       'teamWins': teamWins,
       'teamLosses': teamLosses,
-      'favoriteTeammateUid': favoriteTeammateUid,
-      'favoriteTeammatePlayCount': favoriteTeammatePlayCount,
-      'mostSuccessfulTeammateUid': mostSuccessfulTeammateUid,
-      'mostSuccessfulTeammateWinCount': mostSuccessfulTeammateWinCount,
-      'favoriteCustomTeamName': favoriteCustomTeamName,
-      'favoriteCustomTeamPlayCount': favoriteCustomTeamPlayCount,
-      'mostSuccessfulCustomTeamName': mostSuccessfulCustomTeamName,
-      'mostSuccessfulCustomTeamWinCount': mostSuccessfulCustomTeamWinCount,
+      'mostPlayedOpponentUid': mostPlayedOpponentUid,
+      'mostPlayedOpponentCount': opponentPlayCount[mostPlayedOpponentUid] ?? 0,
+      'mostWinsAgainstOpponentUid': mostWinsAgainstOpponentUid,
+      'mostWinsAgainstOpponentCount': opponentWinCount[mostWinsAgainstOpponentUid] ?? 0,
+      'mostPlayedWithTeammateUid': mostPlayedWithTeammateUid,
+      'mostPlayedWithTeammateCount': teammatePlayCount[mostPlayedWithTeammateUid] ?? 0,
+      'mostWinsWithTeammateUid': mostWinsWithTeammateUid,
+      'mostWinsWithTeammateCount': teammateWinCount[mostWinsWithTeammateUid] ?? 0,
+      'mostPlayedWithSoloCustomTeam': mostPlayedWithSoloCustomTeam,
+      'mostPlayedWithSoloCustomTeamCount': soloCustomTeamPlayCount[mostPlayedWithSoloCustomTeam] ?? 0,
+      'mostWinsWithSoloCustomTeam': mostWinsWithSoloCustomTeam,
+      'mostWinsWithSoloCustomTeamCount': soloCustomTeamWinCount[mostWinsWithSoloCustomTeam] ?? 0,
+      'mostPlayedWithGroupCustomTeam': mostPlayedWithGroupCustomTeam,
+      'mostPlayedWithGroupCustomTeamCount': groupCustomTeamPlayCount[mostPlayedWithGroupCustomTeam] ?? 0,
+      'mostWinsWithGroupCustomTeam': mostWinsWithGroupCustomTeam,
+      'mostWinsWithGroupCustomTeamCount': groupCustomTeamWinCount[mostWinsWithGroupCustomTeam] ?? 0,
     };
   }
 
@@ -171,6 +255,22 @@ class _ResultsScreenState extends State<ResultsScreen> {
           }
 
           final matches = snapshot.data!.docs;
+          
+          // [تعديل] تشغيل الفحص التلقائي على البيانات الجديدة بشكل أكثر موثوقية
+          _runAutoConfirmCheckOnSnapshot(matches);
+          
+          final pendingMatches = matches.where((doc) {
+            final data = doc.data() as Map<String, dynamic>?;
+            return data?['status'] == 'pending';
+          }).toList();
+          
+          final otherMatches = matches.where((doc) {
+            final data = doc.data() as Map<String, dynamic>?;
+            return data?['status'] != 'pending';
+          }).toList();
+
+          final sortedMatches = [...pendingMatches, ...otherMatches];
+
           final stats = _calculatePersonalStats(matches, currentUserUid);
 
           return Column(
@@ -179,11 +279,10 @@ class _ResultsScreenState extends State<ResultsScreen> {
               Expanded(
                 child: ListView.builder(
                   padding: const EdgeInsets.symmetric(vertical: 8.0, horizontal: 8.0),
-                  itemCount: matches.length,
+                  itemCount: sortedMatches.length,
                   itemBuilder: (context, index) {
-                    final matchDoc = matches[index];
+                    final matchDoc = sortedMatches[index];
                     final match = matchDoc.data() as Map<String, dynamic>;
-                    
                     final int team1Score = (match['team1_score'] as num?)?.toInt() ?? 0;
                     final int team2Score = (match['team2_score'] as num?)?.toInt() ?? 0;
                     final String status = match['status'] as String? ?? 'غير معروف';
@@ -281,87 +380,149 @@ class _ResultsScreenState extends State<ResultsScreen> {
     );
   }
 
-  // [تعديل] واجهة عرض الإحصائيات لاستيعاب البيانات الجديدة
   Widget _buildStatsSection(Map<String, dynamic> stats) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
       child: Card(
         elevation: 4,
-        child: Padding(
-          padding: const EdgeInsets.all(16.0),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text("إحصائياتك الشخصية", style: Theme.of(context).textTheme.titleLarge, textAlign: TextAlign.center),
-              const Divider(height: 24),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceAround,
-                children: [
-                  _StatItem(label: 'فوز فردي', value: stats['soloWins'].toString(), color: Colors.green.shade400),
-                  _StatItem(label: 'خسارة فردي', value: stats['soloLosses'].toString(), color: Colors.red.shade400),
-                  _StatItem(label: 'فوز جماعي', value: stats['teamWins'].toString(), color: Colors.blue.shade400),
-                  _StatItem(label: 'خسارة جماعي', value: stats['teamLosses'].toString(), color: Colors.orange.shade400),
-                ],
+        child: Column(
+          children: [
+            InkWell(
+              onTap: () => setState(() => _isStatsExpanded = !_isStatsExpanded),
+              borderRadius: const BorderRadius.vertical(top: Radius.circular(15.0)),
+              child: Padding(
+                padding: const EdgeInsets.all(16.0),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text("إحصائياتك الشخصية", style: Theme.of(context).textTheme.titleLarge),
+                    const SizedBox(width: 8),
+                    Icon(_isStatsExpanded ? Icons.expand_less : Icons.expand_more),
+                  ],
+                ),
               ),
-              const SizedBox(height: 16),
-              if (stats['favoriteTeammateUid'] != null)
-                _buildTeammateStat(
-                  label: "الأكثر لعبًا معه:",
-                  uid: stats['favoriteTeammateUid'],
-                  count: stats['favoriteTeammatePlayCount'],
-                  suffix: "مباراة",
-                  icon: Icons.people_alt_rounded
-                ),
-              if (stats['mostSuccessfulTeammateUid'] != null)
-                 _buildTeammateStat(
-                  label: "الأكثر فوزًا معه:",
-                  uid: stats['mostSuccessfulTeammateUid'],
-                  count: stats['mostSuccessfulTeammateWinCount'],
-                  suffix: "فوز",
-                  icon: Icons.emoji_events_rounded
-                ),
-              // [جديد] عرض إحصائيات الفرق المخصصة
-              if (stats['favoriteCustomTeamName'] != null)
-                _buildCustomTeamStat(
-                  label: "الفريق الأكثر لعبًا به فرديًا:",
-                  teamName: stats['favoriteCustomTeamName'],
-                  count: stats['favoriteCustomTeamPlayCount'],
-                  suffix: "مباراة",
-                  icon: Icons.shield_rounded
-                ),
-              if (stats['mostSuccessfulCustomTeamName'] != null)
-                _buildCustomTeamStat(
-                  label: "الفريق الأكثر فوزًا به فرديًا:",
-                  teamName: stats['mostSuccessfulCustomTeamName'],
-                  count: stats['mostSuccessfulCustomTeamWinCount'],
-                  suffix: "فوز",
-                  icon: Icons.star_rounded
-                ),
-            ],
-          ),
+            ),
+            AnimatedSize(
+              duration: const Duration(milliseconds: 300),
+              curve: Curves.easeInOut,
+              child: Container(
+                child: !_isStatsExpanded
+                    ? null
+                    : Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            const Divider(height: 1),
+                            const SizedBox(height: 16),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceAround,
+                              children: [
+                                _StatItem(label: 'فوز فردي', value: stats['soloWins'].toString(), color: Colors.green.shade400),
+                                _StatItem(label: 'خسارة فردي', value: stats['soloLosses'].toString(), color: Colors.red.shade400),
+                                _StatItem(label: 'فوز جماعي', value: stats['teamWins'].toString(), color: Colors.blue.shade400),
+                                _StatItem(label: 'خسارة جماعي', value: stats['teamLosses'].toString(), color: Colors.orange.shade400),
+                              ],
+                            ),
+                            const SizedBox(height: 20),
+                            if (stats['mostPlayedOpponentUid'] != null)
+                              _buildPlayerStat(
+                                label: "أكثر من لعبت ضده:",
+                                uid: stats['mostPlayedOpponentUid'],
+                                count: stats['mostPlayedOpponentCount'],
+                                suffix: "مباراة",
+                                icon: Icons.person_search_rounded,
+                                iconColor: Colors.red.shade300,
+                              ),
+                            if (stats['mostWinsAgainstOpponentUid'] != null)
+                              _buildPlayerStat(
+                                label: "أكثر من فزت عليه:",
+                                uid: stats['mostWinsAgainstOpponentUid'],
+                                count: stats['mostWinsAgainstOpponentCount'],
+                                suffix: "فوز",
+                                icon: Icons.military_tech_rounded,
+                                iconColor: Colors.green.shade300,
+                              ),
+                            if (stats['mostPlayedWithTeammateUid'] != null)
+                              _buildPlayerStat(
+                                label: "أكثر من لعبت معه:",
+                                uid: stats['mostPlayedWithTeammateUid'],
+                                count: stats['mostPlayedWithTeammateCount'],
+                                suffix: "مباراة",
+                                icon: Icons.people_alt_rounded,
+                                iconColor: Colors.blue.shade300,
+                              ),
+                            if (stats['mostWinsWithTeammateUid'] != null)
+                              _buildPlayerStat(
+                                label: "أكثر من فزت معه:",
+                                uid: stats['mostWinsWithTeammateUid'],
+                                count: stats['mostWinsWithTeammateCount'],
+                                suffix: "فوز",
+                                icon: Icons.emoji_events_rounded,
+                                iconColor: Colors.amber.shade300,
+                              ),
+                            if (stats['mostPlayedWithSoloCustomTeam'] != null)
+                              _buildCustomTeamStat(
+                                label: "أكثر فريق فردي لعبت به:",
+                                teamName: stats['mostPlayedWithSoloCustomTeam'],
+                                count: stats['mostPlayedWithSoloCustomTeamCount'],
+                                suffix: "مباراة",
+                                icon: Icons.person_rounded
+                              ),
+                            if (stats['mostWinsWithSoloCustomTeam'] != null)
+                              _buildCustomTeamStat(
+                                label: "أكثر فريق فردي فزت به:",
+                                teamName: stats['mostWinsWithSoloCustomTeam'],
+                                count: stats['mostWinsWithSoloCustomTeamCount'],
+                                suffix: "فوز",
+                                icon: Icons.star_border_purple500_sharp
+                              ),
+                            if (stats['mostPlayedWithGroupCustomTeam'] != null)
+                              _buildCustomTeamStat(
+                                label: "أكثر فريق جماعي لعبت به:",
+                                teamName: stats['mostPlayedWithGroupCustomTeam'],
+                                count: stats['mostPlayedWithGroupCustomTeamCount'],
+                                suffix: "مباراة",
+                                icon: Icons.shield_rounded
+                              ),
+                            if (stats['mostWinsWithGroupCustomTeam'] != null)
+                              _buildCustomTeamStat(
+                                label: "أكثر فريق جماعي فزت به:",
+                                teamName: stats['mostWinsWithGroupCustomTeam'],
+                                count: stats['mostWinsWithGroupCustomTeamCount'],
+                                suffix: "فوز",
+                                icon: Icons.star_rounded
+                              ),
+                          ],
+                        ),
+                      ),
+              ),
+            ),
+          ],
         ),
       ),
     );
   }
   
-  // [تعديل] واجهة عرض إحصائيات الزميل لإضافة العدد
-  Widget _buildTeammateStat({required String label, required String uid, required int count, required String suffix, required IconData icon}) {
+  Widget _buildPlayerStat({required String label, required String uid, required int count, required String suffix, required IconData icon, required Color iconColor}) {
     return FutureBuilder<String>(
       future: _getUserName(uid),
       builder: (context, snapshot) {
-        if (!snapshot.hasData) return const SizedBox.shrink();
+        if (!snapshot.hasData || (snapshot.data?.isEmpty ?? true)) return const SizedBox.shrink();
         return Padding(
-          padding: const EdgeInsets.only(top: 8.0),
+          padding: const EdgeInsets.only(top: 12.0),
           child: Row(
-            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Icon(icon, size: 18, color: Colors.amber),
-              const SizedBox(width: 8),
+              Icon(icon, size: 20, color: iconColor),
+              const SizedBox(width: 10),
               Text(label, style: const TextStyle(fontSize: 14, color: Colors.white70)),
-              const SizedBox(width: 8),
-              Text(
-                '${snapshot.data!} (${count.toString()} $suffix)',
-                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+              const Spacer(),
+              Flexible(
+                child: Text(
+                  '${snapshot.data!} (${count.toString()} $suffix)',
+                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
             ],
           ),
@@ -370,20 +531,21 @@ class _ResultsScreenState extends State<ResultsScreen> {
     );
   }
 
-  // [جديد] واجهة عرض إحصائيات الفريق المخصص
   Widget _buildCustomTeamStat({required String label, required String teamName, required int count, required String suffix, required IconData icon}) {
     return Padding(
-      padding: const EdgeInsets.only(top: 8.0),
+      padding: const EdgeInsets.only(top: 12.0),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          Icon(icon, size: 18, color: Colors.cyan),
-          const SizedBox(width: 8),
+          Icon(icon, size: 20, color: Colors.cyan),
+          const SizedBox(width: 10),
           Text(label, style: const TextStyle(fontSize: 14, color: Colors.white70)),
-          const SizedBox(width: 8),
-          Text(
-            '$teamName (${count.toString()} $suffix)',
-            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+          const Spacer(),
+          Flexible(
+            child: Text(
+              '$teamName (${count.toString()} $suffix)',
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.bold),
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
         ],
       ),
@@ -509,3 +671,4 @@ class _ResultsScreenState extends State<ResultsScreen> {
     );
   }
 }
+

@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
-import 'friends_screen.dart';
+import 'friends_screen.dart'; // افترض وجود هذا الملف
 import 'results_screen.dart';
+// import 'challenge_screen.dart';
+
 
 class MainNavScreen extends StatefulWidget {
   const MainNavScreen({super.key});
@@ -13,9 +15,11 @@ class _MainNavScreenState extends State<MainNavScreen> {
   int _selectedIndex = 0;
 
   // قائمة الواجهات التي سيتم التنقل بينها
+  // تم إضافة شاشة التحدي هنا
   static const List<Widget> _widgetOptions = <Widget>[
     ResultsScreen(),
     FriendsScreen(),
+    // CreateChallengeScreen()
   ];
 
   void _onItemTapped(int index) {
@@ -43,6 +47,12 @@ class _MainNavScreenState extends State<MainNavScreen> {
             activeIcon: Icon(Icons.people),
             label: 'الأصدقاء',
           ),
+          // [تعديل] تم إضافة أيقونة التحدي هنا
+          // BottomNavigationBarItem(
+          //   icon: Icon(Icons.flag_outlined),
+          //   activeIcon: Icon(Icons.flag),
+          //   label: 'التحدي',
+          // ),
         ],
         currentIndex: _selectedIndex,
         onTap: _onItemTapped,
